@@ -84,15 +84,19 @@ def read_logind():
 
 
 def has_battery():
-    """A laptop: only then is there a lid to ask about."""
+    """A laptop: only then is there a lid to ask about. Wireless headsets,
+    mice and controllers have batteries too, marked with scope "Device"."""
+    def read(path):
+        try:
+            with open(path) as f:
+                return f.read().strip()
+        except OSError:
+            return ""
     root = "/sys/class/power_supply"
     for name in (os.listdir(root) if os.path.isdir(root) else []):
-        try:
-            with open(os.path.join(root, name, "type")) as f:
-                if f.read().strip() == "Battery":
-                    return True
-        except OSError:
-            pass
+        if read(os.path.join(root, name, "type")) == "Battery" \
+                and read(os.path.join(root, name, "scope")) != "Device":
+            return True
     return False
 
 
