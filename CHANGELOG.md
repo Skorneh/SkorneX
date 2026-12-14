@@ -3,6 +3,11 @@
 What changed in each SkorneX version. Updates shows the installed version and
 the newest one; each version is also a release on GitHub.
 
+## 0.5.7
+- New pink color theme, Rose, in Personalize.
+- Desktops with a wireless mouse, headset or controller no longer show a
+  battery on the taskbar or laptop lid options in Power settings.
+
 ## 0.5.6
 - New Startup apps settings: choose which apps start when you log in, like
   Task Manager's Startup tab. Apps' own "start when I log in" options (Discord,
