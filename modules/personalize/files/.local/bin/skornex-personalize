@@ -37,6 +37,7 @@ THEMES = {
     "Forest": "0b0f0c 161d18 233028 8a9a8f d5e0d8 6fbf8a e07a6c",
     "Plum": "0f0b12 1c1622 2c2434 9a8fa6 ddd5e6 b48ce8 e0707a",
     "Ember": "100c0a 1f1813 33281f a6968a e6dcd5 e8a05c e06060",
+    "Rose": "120b0f 22161c 35242d a68f9b e6d5de f08cb8 e8804f",
 }
 THEMES = {name: dict(zip(KEYS, values.split())) for name, values in THEMES.items()}
 # The colors you can pick one by one: the main four first, the rest under "More colors".

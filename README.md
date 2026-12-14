@@ -217,7 +217,7 @@ remove one without touching the others.
 | `mouse` | Mouse settings | Pointer speed, acceleration, scroll speed and direction, swap buttons, double-click speed, pointer size, touchpad tap-to-click. |
 | `keyboard` | Keyboard settings | Keyboard layouts (languages) and the keys that switch them, key repeat, Num Lock. |
 | `shortcuts` | Keyboard shortcuts | Every desktop-wide shortcut in one list: change its keys, turn it off, or add your own that opens an app, runs a command, presses other keys, or clicks the mouse (for example Alt+1 = left click). Shortcuts inside apps (Ctrl+C in the browser) belong to each app. |
-| `personalize` | Personalize | Color themes (Graphite, Midnight, Forest, Plum, Ember), or pick each color yourself (background, menus, text, accent, and more), and a desktop wallpaper. |
+| `personalize` | Personalize | Color themes (Graphite, Midnight, Forest, Plum, Ember, Rose), or pick each color yourself (background, menus, text, accent, and more), and a desktop wallpaper. |
 | `datetime` | Date & time | Time zone (type a city to find it), set the time automatically, 12- or 24-hour clock on the taskbar. |
 | `defaults` | Default apps | Which app opens web links, email links, folders, text, pictures, videos, music, PDFs and zip files. |
 | `startup` | Startup apps | Which apps start when you log in, each with an on/off switch, plus Add an app. Apps that add themselves (Discord's or Steam's own "start when I log in" option) show up here too. |
