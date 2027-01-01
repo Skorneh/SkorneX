@@ -4,16 +4,22 @@
     skornex-taskmgr      open it (Ctrl+Shift+Esc, or search "Task Manager")
 
 Like Windows Task Manager:
-  - Apps: everything with an open window, with its CPU and memory use.
+  - Apps: everything with an open window, with its CPU, memory and
+    (on NVIDIA) GPU use.
   - Background processes: everything else running as you.
   - Select a row and press End task (or Delete), or right-click it.
     End task asks the app to close, and forces it two seconds later if it
     hasn't. Everything the app started (Firefox tabs, a game…) goes with it.
+  - Performance tab: live graphs of CPU, memory and GPU use over the last
+    minute. GPUs: NVIDIA (through nvidia-smi) and AMD.
 """
 
+import collections
 import faulthandler
+import glob
 import os
 import signal
+import subprocess
 import sys
 
 import gi
@@ -22,17 +28,20 @@ faulthandler.enable()
 
 gi.require_version("Gtk", "3.0")
 gi.require_version("Gdk", "3.0")
+gi.require_version("PangoCairo", "1.0")
 gi.require_version("Libxfce4windowing", "0.0")
-from gi.repository import Gdk, Gio, GLib, Gtk, Pango  # noqa: E402
+from gi.repository import Gdk, Gio, GLib, Gtk, Pango, PangoCairo  # noqa: E402
 from gi.repository import Libxfce4windowing as Xfw  # noqa: E402
 
 REFRESH_SECONDS = 2
+HISTORY = 60              # seconds shown in the Performance graphs
 PAGE = os.sysconf("SC_PAGE_SIZE")
 TICKS = os.sysconf("SC_CLK_TCK")
 CPUS = os.cpu_count() or 1
 
 # Tree columns
-COL_ICON, COL_NAME, COL_CPU, COL_MEM, COL_PID, COL_KEY, COL_CPU_SORT, COL_MEM_SORT = range(8)
+(COL_ICON, COL_NAME, COL_CPU, COL_MEM, COL_PID, COL_KEY, COL_CPU_SORT, COL_MEM_SORT,
+ COL_GPU, COL_VRAM, COL_GPU_SORT, COL_VRAM_SORT) = range(12)
 
 
 # --- Reading processes ------------------------------------------------------
@@ -89,12 +98,428 @@ def human(nbytes):
     return f"{mb / 1024:.1f} GB" if mb >= 1024 else f"{mb:.0f} MB"
 
 
+# --- Reading CPU, memory and GPU use ----------------------------------------
+
+def read_text(path):
+    try:
+        with open(path) as f:
+            return f.read().strip()
+    except (OSError, UnicodeDecodeError):
+        return ""
+
+
+def number(text):
+    """A reading as a number, or None ("[N/A]", a missing file…)."""
+    try:
+        return float(text)
+    except ValueError:
+        return None
+
+
+def percent(part, whole):
+    return part / whole * 100 if whole else 0.0
+
+
+def show(value, unit, digits=0):
+    return "–" if value is None else f"{value:.{digits}f}{unit}"
+
+
+class Metric:
+    """One entry in the Performance tab. sample() runs once a second and sets:
+    graphs   {title: use in %}, or None when there's no reading
+    summary  the line under the name on the left
+    stats    [(label, value)] under the graphs"""
+
+    graph_titles = ("Utilization",)
+
+    def __init__(self, title, name):
+        self.title, self.name = title, name
+        self.graphs, self.summary, self.stats = {}, "", []
+
+
+class Cpu(Metric):
+    def __init__(self):
+        name = next((line.split(":", 1)[1].strip() for line in read_text("/proc/cpuinfo").splitlines()
+                     if line.startswith("model name")), "Processor")
+        super().__init__("CPU", name)
+        self.last = None
+        self.freq_files = glob.glob("/sys/devices/system/cpu/cpu[0-9]*/cpufreq/scaling_cur_freq")
+        cores = {(read_text(d + "/physical_package_id"), read_text(d + "/core_id"))
+                 for d in glob.glob("/sys/devices/system/cpu/cpu[0-9]*/topology")}
+        self.cores = len(cores) or CPUS
+        self.temp_file = None
+        for hwmon in glob.glob("/sys/class/hwmon/hwmon*"):
+            if read_text(hwmon + "/name") in ("coretemp", "k10temp", "zenpower"):
+                self.temp_file = hwmon + "/temp1_input"
+
+    @staticmethod
+    def times():
+        """(busy, total) CPU time since boot."""
+        t = [int(x) for x in read_text("/proc/stat").splitlines()[0].split()[1:9]]
+        return sum(t) - t[3] - t[4], sum(t)     # minus idle and waiting for disk
+
+    def sample(self):
+        busy, total = self.times()
+        usage = None        # needs two readings to compare
+        if self.last:
+            usage = min(100.0, max(0.0, percent(busy - self.last[0], total - self.last[1])))
+        self.last = busy, total
+        speeds = [v for v in (number(read_text(f)) for f in self.freq_files) if v]
+        speed = sum(speeds) / len(speeds) / 1e6 if speeds else None
+        temp = number(read_text(self.temp_file)) if self.temp_file else None
+        up = int(float(read_text("/proc/uptime").split()[0]))
+        self.graphs = {"Utilization": usage}
+        self.summary = show(usage, "%") + (f"  {speed:.2f} GHz" if speed else "")
+        self.stats = [
+            ("Utilization", show(usage, "%")),
+            ("Average speed", show(speed, " GHz", 2)),
+            ("Temperature", show(temp and temp / 1000, " °C")),
+            ("Processes", str(sum(1 for e in os.listdir("/proc") if e.isdigit()))),
+            ("Threads", read_text("/proc/loadavg").split()[3].split("/")[1]),
+            ("Cores", f"{self.cores} ({CPUS} threads)"),
+            ("Up time", f"{up // 86400}d {up // 3600 % 24:02}:{up // 60 % 60:02}:{up % 60:02}"),
+        ]
+
+
+class Memory(Metric):
+    graph_titles = ("Memory in use",)
+
+    def __init__(self):
+        super().__init__("Memory", "")
+
+    def sample(self):
+        mem = {}
+        for line in read_text("/proc/meminfo").splitlines():
+            key, value = line.split(":", 1)
+            mem[key] = int(value.split()[0]) * 1024
+        total, available = mem["MemTotal"], mem["MemAvailable"]
+        used = total - available
+        usage = percent(used, total)
+        self.name = human(total)
+        self.graphs = {"Memory in use": usage}
+        self.summary = f"{human(used)} of {human(total)} ({usage:.0f}%)"
+        self.stats = [
+            ("In use", human(used)),
+            ("Available", human(available)),
+            ("Cached", human(mem["Cached"] + mem["Buffers"])),
+            ("Swap in use", f"{human(mem['SwapTotal'] - mem['SwapFree'])} of {human(mem['SwapTotal'])}"
+                            if mem["SwapTotal"] else "No swap"),
+        ]
+
+
+class Gpu(Metric):
+    graph_titles = ("Utilization", "Video memory")
+
+    def update(self, usage, used, total, temp, power):
+        """Memory in bytes; None for anything the GPU doesn't report."""
+        vram = percent(used, total) if used is not None and total else None
+        self.graphs = {"Utilization": usage, "Video memory": vram}
+        self.summary = show(usage, "%") + (f"  {temp:.0f} °C" if temp is not None else "")
+        self.stats = [
+            ("Utilization", show(usage, "%")),
+            ("Video memory", "–" if vram is None else f"{human(used)} of {human(total)}"),
+            ("Temperature", show(temp, " °C")),
+            ("Power", show(power, " W")),
+        ]
+
+
+def ask_nvidia(args, done):
+    """Run nvidia-smi in the background, so a slow driver can't freeze the
+    window, then call done(output). False if it couldn't start."""
+    def finished(proc, result):
+        try:
+            _, out, _ = proc.communicate_utf8_finish(result)
+        except GLib.Error:
+            out = ""
+        done(out or "")
+    try:
+        proc = Gio.Subprocess.new(["nvidia-smi"] + args,
+                                  Gio.SubprocessFlags.STDOUT_PIPE | Gio.SubprocessFlags.STDERR_SILENCE)
+    except GLib.Error:
+        return False
+    proc.communicate_utf8_async(None, None, finished)
+    return True
+
+
+def nvidia_asleep(address):
+    """Asking a laptop GPU that's switched off would wake it up."""
+    return read_text(f"/sys/bus/pci/devices/{address}/power/runtime_status") == "suspended"
+
+
+def parse_process_use(text):
+    """nvidia-smi pmon's table as {pid: {gpu: (use in %, memory in bytes)}}."""
+    use, columns = {}, None
+    for line in text.splitlines():
+        if line.startswith("#"):
+            columns = columns or line.lstrip("# ").split()
+            continue
+        row = dict(zip(columns or [], line.split()))
+        if row.get("pid", "").isdigit():
+            use.setdefault(int(row["pid"]), {})[row.get("gpu")] = (
+                number(row.get("sm", "")) or 0.0, (number(row.get("fb", "")) or 0.0) * 1024 * 1024)
+    return use
+
+
+class NvidiaGpu(Gpu):
+
+    def __init__(self, title, name, address):
+        super().__init__(title, name)
+        self.address = address
+        self.busy = False
+        self.update(None, None, None, None, None)
+
+    def sample(self):
+        if nvidia_asleep(self.address):
+            self.update(0.0, None, None, None, None)
+            self.summary = "Asleep"
+        elif not self.busy:
+            self.busy = ask_nvidia(
+                ["-i", self.address, "--format=csv,noheader,nounits",
+                 "--query-gpu=utilization.gpu,memory.used,memory.total,temperature.gpu,power.draw"],
+                self.on_reading)
+
+    def on_reading(self, out):
+        self.busy = False
+        values = [number(v.strip()) for v in out.strip().split(",")]
+        if len(values) != 5:
+            values = [None] * 5
+        usage, used, total, temp, power = values
+        mib = 1024 * 1024
+        self.update(usage, None if used is None else used * mib, None if total is None else total * mib, temp, power)
+
+
+class AmdGpu(Gpu):
+    def __init__(self, title, name, device):
+        super().__init__(title, name)
+        self.device = device
+        self.hwmon = next(iter(glob.glob(device + "/hwmon/hwmon*")), "")
+
+    def sample(self):
+        def read(path, scale=1):
+            value = number(read_text(path))
+            return None if value is None else value / scale
+        power = read(self.hwmon + "/power1_average", 1e6)
+        if power is None:
+            power = read(self.hwmon + "/power1_input", 1e6)
+        self.update(read(self.device + "/gpu_busy_percent"), read(self.device + "/mem_info_vram_used"),
+                    read(self.device + "/mem_info_vram_total"), read(self.hwmon + "/temp1_input", 1000), power)
+
+
+def find_gpus():
+    found = []
+    for folder in sorted(glob.glob("/proc/driver/nvidia/gpus/*")):
+        name = next((line.split(":", 1)[1].strip() for line in read_text(folder + "/information").splitlines()
+                     if line.startswith("Model")), "NVIDIA GPU")
+        found.append((NvidiaGpu, name, os.path.basename(folder)))
+    for busy in sorted(glob.glob("/sys/class/drm/card[0-9]*/device/gpu_busy_percent")):
+        device = os.path.realpath(os.path.dirname(busy))
+        name = read_text(device + "/product_name")
+        if not name:
+            try:
+                out = subprocess.run(["lspci", "-s", os.path.basename(device)],
+                                     capture_output=True, text=True, timeout=2).stdout
+                name = out.split(": ", 1)[1].strip()
+            except (OSError, subprocess.SubprocessError, IndexError):
+                name = "AMD GPU"
+        found.append((AmdGpu, name, device))
+    return [cls("GPU" if len(found) == 1 else f"GPU {i}", name, where)
+            for i, (cls, name, where) in enumerate(found)]
+
+
+# --- The Performance tab ----------------------------------------------------
+
+class Graph(Gtk.DrawingArea):
+    """The last minute of one reading, 0-100%, newest on the right. Point at
+    it to read a value. small: the plain version in the list on the left."""
+
+    def __init__(self, history, small=False):
+        super().__init__()
+        self.history, self.small = history, small
+        self.pointer = None
+        if small:
+            self.set_size_request(64, 42)
+        else:
+            self.set_size_request(260, 90)
+            self.set_vexpand(True)
+            self.add_events(Gdk.EventMask.POINTER_MOTION_MASK | Gdk.EventMask.LEAVE_NOTIFY_MASK)
+            self.connect("motion-notify-event", lambda _w, e: self.point(e.x))
+            self.connect("leave-notify-event", lambda *_: self.point(None))
+        self.connect("draw", self.on_draw)
+
+    def point(self, x):
+        self.pointer = x
+        self.queue_draw()
+        return False
+
+    def on_draw(self, _w, cr):
+        width, height = self.get_allocated_width(), self.get_allocated_height()
+        style = self.get_style_context()
+        ink = style.get_color(Gtk.StateFlags.NORMAL)
+        found, accent = style.lookup_color("theme_selected_bg_color")
+        if not found:
+            accent = ink
+
+        def source(color, alpha):
+            cr.set_source_rgba(color.red, color.green, color.blue, alpha)
+
+        source(ink, 0.04)
+        cr.paint()
+        cr.set_line_width(1)
+        if not self.small:
+            source(ink, 0.10)
+            for i in range(1, 4):
+                y = round(height * i / 4) + 0.5
+                cr.move_to(0, y)
+                cr.line_to(width, y)
+            cr.stroke()
+
+        # Inset so the line isn't cut in half at 0% and 100%.
+        step = width / (HISTORY - 1)
+        first = HISTORY - len(self.history)
+        points = [None if v is None else ((first + i) * step, 1.5 + (height - 3) * (1 - v / 100))
+                  for i, v in enumerate(self.history)]
+        run = []
+        for point in points + [None]:       # a missing reading leaves a gap
+            if point:
+                run.append(point)
+                continue
+            if len(run) > 1:
+                for x, y in run:
+                    cr.line_to(x, y)
+                source(accent, 1)
+                cr.set_line_width(1.5 if self.small else 2)
+                cr.stroke_preserve()
+                cr.line_to(run[-1][0], height)
+                cr.line_to(run[0][0], height)
+                cr.close_path()
+                source(accent, 0.2)
+                cr.fill()
+            run = []
+
+        source(ink, 0.25)
+        cr.set_line_width(1)
+        cr.rectangle(0.5, 0.5, width - 1, height - 1)
+        cr.stroke()
+
+        if self.pointer is None or not self.history:
+            return
+        index = min(len(self.history) - 1, max(0, round(self.pointer / step) - first))
+        if not points[index]:
+            return
+        x, y = points[index]
+        source(ink, 0.5)
+        cr.move_to(x, 0)
+        cr.line_to(x, height)
+        cr.stroke()
+        source(accent, 1)
+        cr.arc(x, y, 4, 0, 6.2832)
+        cr.fill()
+        ago = len(self.history) - 1 - index
+        layout = self.create_pango_layout(f"{self.history[index]:.0f}%  " + (f"{ago} s ago" if ago else "now"))
+        w, h = layout.get_pixel_size()
+        left = x + 8 if x + w + 20 < width else x - w - 20
+        found, base = style.lookup_color("theme_bg_color")
+        if found:
+            source(base, 0.9)
+            cr.rectangle(left, 6, w + 12, h + 6)
+            cr.fill()
+        source(ink, 1)
+        cr.move_to(left + 6, 9)
+        PangoCairo.show_layout(cr, layout)
+
+
+def label(text="", css=None, **props):
+    widget = Gtk.Label(label=text, xalign=0, **props)
+    if css:
+        widget.get_style_context().add_class(css)
+    return widget
+
+
+class Performance(Gtk.Box):
+    """CPU, memory and GPUs on the left, the selected one's graphs on the right."""
+
+    def __init__(self):
+        super().__init__()
+        self.metrics = [Cpu(), Memory()] + find_gpus()
+        self.pages = []
+        self.list = Gtk.ListBox()
+        self.list.set_size_request(215, -1)
+        self.stack = Gtk.Stack()
+        for metric in self.metrics:
+            self.add_metric(metric)
+        self.list.connect("row-selected", lambda _l, row: row and self.stack.set_visible_child_name(str(row.get_index())))
+        scroll = Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.NEVER)
+        scroll.add(self.list)
+        self.pack_start(scroll, False, False, 0)
+        self.pack_start(Gtk.Separator(orientation=Gtk.Orientation.VERTICAL), False, False, 0)
+        self.pack_start(self.stack, True, True, 0)
+        self.show_all()
+        self.list.select_row(self.list.get_row_at_index(0))
+        self.tick()
+        GLib.timeout_add_seconds(1, self.tick)
+
+    def add_metric(self, metric):
+        histories = {t: collections.deque(maxlen=HISTORY) for t in metric.graph_titles}
+
+        row = Gtk.Box(spacing=10, border_width=8)
+        row.pack_start(Graph(histories[metric.graph_titles[0]], small=True), False, False, 0)
+        text = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, valign=Gtk.Align.CENTER)
+        summary = label(css="dim-label")
+        text.pack_start(label(metric.title), False, False, 0)
+        text.pack_start(summary, False, False, 0)
+        row.pack_start(text, True, True, 0)
+        self.list.add(row)
+
+        page = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4, border_width=14)
+        head = Gtk.Box(spacing=12)
+        title = label()
+        title.set_markup(f"<span size='x-large'>{metric.title}</span>")
+        head.pack_start(title, False, False, 0)
+        name = label(ellipsize=Pango.EllipsizeMode.END)
+        name.set_xalign(1)
+        head.pack_end(name, True, True, 0)
+        page.pack_start(head, False, False, 0)
+        for graph_title, history in histories.items():
+            for left, right in ((graph_title, "100%"), (None, None), (f"{HISTORY} seconds", "0")):
+                if left is None:
+                    page.pack_start(Graph(history), True, True, 0)
+                    continue
+                line = Gtk.Box()
+                line.pack_start(label(left, "dim-label"), False, False, 0)
+                line.pack_end(label(right, "dim-label"), False, False, 0)
+                page.pack_start(line, False, False, 0)
+        stats = Gtk.FlowBox(selection_mode=Gtk.SelectionMode.NONE, homogeneous=True, column_spacing=12,
+                            row_spacing=4, min_children_per_line=2, max_children_per_line=4)
+        page.pack_start(stats, False, False, 4)
+        self.stack.add_named(page, str(len(self.pages)))
+        self.pages.append((metric, histories, summary, name, stats, {}))
+
+    def tick(self):
+        for metric, histories, summary, name, stats, values in self.pages:
+            metric.sample()
+            for title, history in histories.items():
+                history.append(metric.graphs.get(title))
+            summary.set_text(metric.summary)
+            name.set_text(metric.name)
+            for key, value in metric.stats:
+                if key not in values:
+                    cell = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+                    cell.pack_start(label(key, "dim-label"), False, False, 0)
+                    values[key] = label()
+                    cell.pack_start(values[key], False, False, 0)
+                    stats.add(cell)
+                    stats.show_all()
+                values[key].set_text(value)
+        self.queue_draw()
+        return True
+
+
 # --- The window -------------------------------------------------------------
 
 class TaskManager(Gtk.ApplicationWindow):
     def __init__(self, app):
         super().__init__(application=app, title="Task Manager")
-        self.set_default_size(680, 560)
+        self.set_default_size(760, 560)
         self.set_icon_name("skornex-taskmgr")
 
         self.apps = {}
@@ -107,12 +532,24 @@ class TaskManager(Gtk.ApplicationWindow):
         self.selected_key = None
         self.row_refs = {}       # key -> row in the list, updated in place
         self.rows = {}
+        self.nvidia = [os.path.basename(d) for d in glob.glob("/proc/driver/nvidia/gpus/*")]
+        self.gpu_use = None      # parse_process_use(), None without a reading
+        self.gpu_busy = False
 
+        # Two tabs: Processes (built here) and Performance.
+        outer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        self.add(outer)
+        tabs = Gtk.Stack()
+        switcher = Gtk.StackSwitcher(stack=tabs, halign=Gtk.Align.CENTER, border_width=8)
+        outer.pack_start(switcher, False, False, 0)
+        outer.pack_start(tabs, True, True, 0)
         box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
-        self.add(box)
+        tabs.add_titled(box, "processes", "Processes")
+        tabs.add_titled(Performance(), "performance", "Performance")
+        self.connect("key-press-event", self.on_window_key)
 
-        # Name, CPU, Memory, sortable by clicking the headers.
-        self.store = Gtk.TreeStore(Gio.Icon, str, str, str, int, str, float, float)
+        # Name, CPU, Memory (and GPU on NVIDIA), sortable by clicking the headers.
+        self.store = Gtk.TreeStore(Gio.Icon, str, str, str, int, str, float, float, str, str, float, float)
         self.view = Gtk.TreeView(model=self.store)
         self.view.set_enable_search(True)
         self.view.set_search_column(COL_NAME)
@@ -129,14 +566,17 @@ class TaskManager(Gtk.ApplicationWindow):
         name_col.set_expand(True)
         name_col.set_sort_column_id(COL_NAME)
         self.view.append_column(name_col)
-        for title, col, sort in (("CPU", COL_CPU, COL_CPU_SORT), ("Memory", COL_MEM, COL_MEM_SORT)):
+        columns = [("CPU", COL_CPU, COL_CPU_SORT), ("Memory", COL_MEM, COL_MEM_SORT)]
+        if self.nvidia:
+            columns += [("GPU", COL_GPU, COL_GPU_SORT), ("GPU memory", COL_VRAM, COL_VRAM_SORT)]
+        for title, col, sort in columns:
             cell = Gtk.CellRendererText(xalign=1.0)
             column = Gtk.TreeViewColumn(title, cell, text=col)
             column.set_sort_column_id(sort)
             column.set_min_width(90)
             column.set_alignment(1.0)
             self.view.append_column(column)
-        for col in (COL_NAME, COL_CPU_SORT, COL_MEM_SORT):
+        for col in (COL_NAME, COL_CPU_SORT, COL_MEM_SORT, COL_GPU_SORT, COL_VRAM_SORT):
             self.store.set_sort_func(col, self.compare, col)
         self.store.set_sort_column_id(COL_MEM_SORT, Gtk.SortType.DESCENDING)
 
@@ -163,6 +603,8 @@ class TaskManager(Gtk.ApplicationWindow):
         self.refresh()
         GLib.timeout_add_seconds(REFRESH_SECONDS, self.refresh)
         self.show_all()
+        tabs.set_visible_child(box)
+        self.view.grab_focus()
 
     # --- Matching windows to processes ---
 
@@ -224,7 +666,9 @@ class TaskManager(Gtk.ApplicationWindow):
             rows.append((key, name, gicon, sorted(pids), "app", wins))
 
         # Background: what's left, grouped by top-level process.
-        rest = {p: i for p, i in procs.items() if p not in claimed and p != os.getpid()}
+        # Not Task Manager itself, or the nvidia-smi it runs.
+        own = set(descendants(procs, os.getpid()))
+        rest = {p: i for p, i in procs.items() if p not in claimed and p not in own}
         for pid, info in rest.items():
             if info["ppid"] in rest:
                 continue
@@ -235,7 +679,36 @@ class TaskManager(Gtk.ApplicationWindow):
 
     # --- Updating the list ---
 
+    def gpu_values(self, pids):
+        """The four GPU columns for a row. With several GPUs, the busiest one's
+        use (like Windows) and the memory of all of them."""
+        if self.gpu_use is None:
+            return ["–", "–", 0.0, 0.0]
+        per_gpu, memory = {}, 0.0
+        for pid in pids:
+            for gpu, (usage, used) in self.gpu_use.get(pid, {}).items():
+                per_gpu[gpu] = per_gpu.get(gpu, 0.0) + usage
+                memory += used
+        usage = min(100.0, max(per_gpu.values(), default=0.0))
+        return [f"{usage:.0f}%", human(memory), usage, memory]
+
+    def read_gpu(self):
+        awake = [a for a in self.nvidia if not nvidia_asleep(a)]
+        if not awake:
+            self.gpu_use = {} if self.nvidia else None
+        elif not self.gpu_busy:
+            self.gpu_busy = ask_nvidia(["pmon", "-c", "1", "-s", "um", "-i", ",".join(awake)], self.on_gpu)
+
+    def on_gpu(self, out):
+        self.gpu_busy = False
+        self.gpu_use = parse_process_use(out) if out.startswith("#") else None
+        for key, ref in self.row_refs.items():
+            if key in self.rows and ref.valid():
+                self.store.set(self.store.get_iter(ref.get_path()),
+                               [COL_GPU, COL_VRAM, COL_GPU_SORT, COL_VRAM_SORT], self.gpu_values(self.rows[key][3]))
+
     def refresh(self):
+        self.read_gpu()      # fills in the GPU columns when it's done
         procs, rows = self.gather()
         now = GLib.get_monotonic_time() / 1e6
         elapsed = (now - self.last_time) if self.last_time else None
@@ -253,7 +726,7 @@ class TaskManager(Gtk.ApplicationWindow):
         if not hasattr(self, "parents"):
             self.parents = {}
             for kind, rank in (("app", 0), ("background", 1)):
-                it = self.store.append(None, [None, "", "", "", rank, "", 0.0, 0.0])
+                it = self.store.append(None, [None, "", "", "", rank, "", 0.0, 0.0, "", "", 0.0, 0.0])
                 self.parents[kind] = Gtk.TreeRowReference.new(self.store, self.store.get_path(it))
         for key in list(self.row_refs):
             if key not in self.rows or not self.row_refs[key].valid():
@@ -266,9 +739,10 @@ class TaskManager(Gtk.ApplicationWindow):
             total_mem += mem
             usage = cpu(pids)
             values = [gicon, name, f"{usage:.1f}%", human(mem), pids[0] if pids else 0, key, usage, float(mem)]
+            values += self.gpu_values(pids)
             ref = self.row_refs.get(key)
             if ref and ref.valid():
-                self.store.set(self.store.get_iter(ref.get_path()), list(range(8)), values)
+                self.store.set(self.store.get_iter(ref.get_path()), list(range(len(values))), values)
             else:
                 parent = self.store.get_iter(self.parents[kind].get_path())
                 it = self.store.append(parent, values)
@@ -367,6 +841,9 @@ class TaskManager(Gtk.ApplicationWindow):
         if event.keyval == Gdk.KEY_Delete:
             self.end_task()
             return True
+        return False
+
+    def on_window_key(self, _w, event):
         ctrl_w = event.state & Gdk.ModifierType.CONTROL_MASK and Gdk.keyval_to_lower(event.keyval) == Gdk.KEY_w
         if event.keyval == Gdk.KEY_Escape or ctrl_w:
             self.close()

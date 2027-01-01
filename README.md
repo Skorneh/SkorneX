@@ -181,7 +181,7 @@ itself just moves it. Add app shortcuts from a taskbar button's right-click menu
 | **Notepad** | Mousepad: tabs, line numbers, syntax colors. Opens text files you double-click. |
 | **Snipping Tool** | Screenshots from a window: Rectangle or Full screen, an optional delay, then Save, Copy or Edit in Paint. Print Screen still works too. |
 | **Paint** | SkorneX Paint, laid out like Microsoft Paint. Pictures open in it when you double-click them. Take a screenshot, open Paint, press Ctrl+V, mark it up, Ctrl+S. |
-| **Task Manager** (Ctrl+Shift+Esc) | Apps and background processes with CPU and memory. Select one and press End task. |
+| **Task Manager** (Ctrl+Shift+Esc) | Apps and background processes with CPU, memory and (on NVIDIA) GPU use. Select one and press End task. The Performance tab graphs CPU, memory and GPU use over the last minute. |
 | **VLC** | Plays videos and music; the default for both. |
 | **Programs you download** | Double-click a `.run`, `.sh` or `.AppImage` file: Terminal opens, asks "Run it?", then runs it (an installer, for example). |
 | **Archive manager** | Zip files: right-click in Files for **Extract here** or **Compress**, or double-click a zip to look inside. |

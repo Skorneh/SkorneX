@@ -3,6 +3,13 @@
 What changed in each SkorneX version. Updates shows the installed version and
 the newest one; each version is also a release on GitHub.
 
+## 0.5.8
+- Task Manager has a Performance tab: live graphs of CPU, memory and GPU use
+  over the last minute, with temperature, speed, video memory and power.
+- Task Manager lists GPU use and GPU memory for each app (NVIDIA cards).
+- Takes back 0.5.7: the Rose color theme, and hiding the battery icon on
+  desktops with a wireless mouse or headset.
+
 ## 0.5.6
 - New Startup apps settings: choose which apps start when you log in, like
   Task Manager's Startup tab. Apps' own "start when I log in" options (Discord,
