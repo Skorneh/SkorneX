@@ -108,14 +108,13 @@ def clock_format():
 
 
 def find_battery():
-    """The laptop's battery in /sys, or None on a desktop PC."""
+    """The laptop's battery in /sys, or None on a desktop PC. Batteries in
+    wireless headsets, mice and controllers show up here too, marked with
+    scope "Device", so those are skipped."""
     for path in sorted(glob.glob("/sys/class/power_supply/*")):
-        try:
-            with open(os.path.join(path, "type")) as f:
-                if f.read().strip() == "Battery" and os.path.exists(os.path.join(path, "capacity")):
-                    return path
-        except OSError:
-            pass
+        if read_sys(path, "type") == "Battery" and read_sys(path, "scope") != "Device" \
+                and os.path.exists(os.path.join(path, "capacity")):
+            return path
     return None
 
 
